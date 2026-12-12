@@ -1,8 +1,10 @@
-// AndyAudio (Bluetooth audio splitter): plays whatever one output device is playing on other output devices too.
-// Windows audio (WASAPI) loopback capture -> shared-mode render on each chosen device. No drivers, no dependencies.
+// AndyAudio (Bluetooth audio splitter): plays the PC's sound on several output devices at once, in sync.
+// While running, Windows plays into a spare "source" device that AndyAudio mutes; AndyAudio captures it (WASAPI loopback,
+// which ignores mute) and writes the same copy to every chosen speaker, so they all get the same delay.
 // Written for the C# 5 compiler that ships with Windows (.NET Framework 4.x), so no newer syntax.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -14,17 +16,23 @@ namespace AndyAudio
     class Device
     {
         public string Id, Name;
+        public bool Checked;                         // UI state, kept across "Refresh devices"
+        public volatile int Volume = 100, Delay = 0; // read live by the audio thread
+        // A squared curve sounds closer to even steps of loudness than a straight line.
+        public float Gain { get { float v = Volume / 100f; return v * v; } }
         public override string ToString() { return Name; }
     }
 
     static class Wasapi
     {
         public const int Render = 0, Capture = 1;
-        const int Active = 1, Multimedia = 1, ClsctxAll = 23;
+        const int Active = 1, ConsoleRole = 0, Multimedia = 1, ClsctxAll = 23;
         public const int Loopback = 0x00020000, AutoConvertPcm = unchecked((int)0x80000000), SrcDefaultQuality = 0x08000000;
         static readonly Guid IidAudioClient = new Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
+        static readonly Guid IidEndpointVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
         public static readonly Guid IidCaptureClient = new Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
         public static readonly Guid IidRenderClient = new Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+        public static readonly Guid IidAudioClock = new Guid("CD63314F-3FBA-4a1b-812C-EF96358728E7");
         static PropKey FriendlyName = new PropKey { Fmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), Pid = 14 };
 
         static IMMDeviceEnumerator Enumerator() { return (IMMDeviceEnumerator)new MMDeviceEnumerator(); }
@@ -61,15 +69,25 @@ namespace AndyAudio
             return id;
         }
 
-        public static IAudioClient Client(string id)
+        // Undocumented but stable since Windows 7 (the same call the Windows sound settings and EarTrumpet use).
+        public static void SetDefault(string id)
+        {
+            var p = (IPolicyConfig)new PolicyConfigClient();
+            p.SetDefaultEndpoint(id, ConsoleRole);
+            p.SetDefaultEndpoint(id, Multimedia);
+        }
+
+        static object Activate(string id, Guid iid)
         {
             IMMDevice d;
             Enumerator().GetDevice(id, out d);
-            Guid g = IidAudioClient;
             object o;
-            d.Activate(ref g, ClsctxAll, IntPtr.Zero, out o);
-            return (IAudioClient)o;
+            d.Activate(ref iid, ClsctxAll, IntPtr.Zero, out o);
+            return o;
         }
+
+        public static IAudioClient Client(string id) { return (IAudioClient)Activate(id, IidAudioClient); }
+        public static IAudioEndpointVolume Volume(string id) { return (IAudioEndpointVolume)Activate(id, IidEndpointVolume); }
 
         public static T Service<T>(IAudioClient c, Guid iid)
         {
@@ -81,6 +99,38 @@ namespace AndyAudio
         [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
         [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] public static extern void Copy(IntPtr dst, IntPtr src, IntPtr bytes);
         [DllImport("winmm.dll")] public static extern int timeBeginPeriod(int ms);
+    }
+
+    // Points Windows at the source device and mutes it; Undo puts both back. Runs on the UI thread.
+    class Takeover
+    {
+        readonly string source, oldDefault;
+        readonly bool oldMute;
+        IAudioEndpointVolume vol;
+
+        public Takeover(string sourceId)
+        {
+            source = sourceId;
+            oldDefault = Wasapi.DefaultId(Wasapi.Render);
+            vol = Wasapi.Volume(sourceId);
+            vol.GetMute(out oldMute);
+            Guid g = Guid.Empty;
+            vol.SetMute(true, ref g); // mute first so nothing blares out of it when Windows switches over
+            if (oldDefault != source) Wasapi.SetDefault(source);
+        }
+
+        public void Undo()
+        {
+            if (vol == null) return;
+            try
+            {
+                // Only switch back if the user hasn't picked another output themselves meanwhile.
+                if (oldDefault != source && Wasapi.DefaultId(Wasapi.Render) == source) Wasapi.SetDefault(oldDefault);
+            }
+            catch (Exception) { } // old device gone (e.g. speaker switched off): Windows picks one itself
+            try { Guid g = Guid.Empty; vol.SetMute(oldMute, ref g); } catch (Exception) { }
+            vol = null;
+        }
     }
 
     // Copies the source device's loopback stream to every output until stopped. All audio objects live on this one worker thread.
@@ -116,17 +166,16 @@ namespace AndyAudio
                 cap.GetMixFormat(out fmt);
                 cap.Initialize(0, Wasapi.Loopback, 2000000, 0, fmt, IntPtr.Zero); // 200 ms capture buffer
                 var cc = Wasapi.Service<IAudioCaptureClient>(cap, Wasapi.IidCaptureClient);
-                int rate = Marshal.ReadInt32(fmt, 4), block = Marshal.ReadInt16(fmt, 12);
 
                 var failed = new List<string>();
                 foreach (var d in devices)
                 {
-                    try { outs.Add(new Output(d, fmt, rate, block)); }
-                    catch (Exception e) { failed.Add(d.Name + " (" + e.Message + ")"); }
+                    try { outs.Add(new Output(d, fmt)); }
+                    catch (Exception e) { failed.Add(d.Name + " (" + e.Message.Trim() + ")"); }
                 }
                 if (outs.Count == 0) throw new Exception("could not open " + string.Join(", ", failed));
                 cap.Start();
-                OnStatus("Playing on " + string.Join(", ", outs.Select(o => o.Name)) +
+                OnStatus("Playing on " + string.Join(", ", outs.Select(o => o.Dev.Name)) +
                          (failed.Count > 0 ? ".  Could not open: " + string.Join(", ", failed) : ""));
 
                 while (running)
@@ -143,10 +192,10 @@ namespace AndyAudio
                         bool silent = (flags & 2) != 0;
                         for (int i = outs.Count - 1; i >= 0; i--)
                         {
-                            try { outs[i].Write(data, frames, silent); }
+                            try { outs[i].Write(data, (int)frames, silent, qpc); }
                             catch (Exception) // device turned off or disconnected: keep the others going
                             {
-                                OnStatus("Lost " + outs[i].Name + ", still playing on the rest.");
+                                OnStatus("Lost " + outs[i].Dev.Name + ", still playing on the rest.");
                                 outs[i].Dispose();
                                 outs.RemoveAt(i);
                             }
@@ -159,7 +208,7 @@ namespace AndyAudio
             }
             catch (Exception e)
             {
-                end = "Stopped: " + e.Message;
+                end = "Stopped: " + e.Message.Trim();
             }
             foreach (var o in outs) o.Dispose();
             if (cap != null) try { cap.Stop(); } catch (Exception) { }
@@ -169,50 +218,130 @@ namespace AndyAudio
         }
     }
 
+    // One speaker. Keeps its buffer filled to exactly BaseMs + its Delay, so every speaker plays each sample at the same moment.
     class Output : IDisposable
     {
-        public readonly string Name;
+        const int BaseMs = 30; // headroom against packet timing jitter; the same for every speaker, so it doesn't affect sync
+        public readonly Device Dev;
         readonly IAudioClient client;
         readonly IAudioRenderClient render;
-        readonly uint size, cushion;
-        readonly int block;
+        readonly int size, rate, channels, block;
+        readonly bool isFloat;
+        readonly IAudioClock clock;
+        readonly double clockFreq;
+        float[] scratch = new float[0];
+        long written;                    // frames handed to Windows, counted from the last restart
+        double offset = double.MaxValue; // see Write
+        double avgErr;
+        int lastDelay = -1;
 
-        public Output(Device d, IntPtr fmt, int rate, int block)
+        public Output(Device d, IntPtr fmt)
         {
-            Name = d.Name;
-            this.block = block;
+            Dev = d;
+            channels = Marshal.ReadInt16(fmt, 2);
+            rate = Marshal.ReadInt32(fmt, 4);
+            block = Marshal.ReadInt16(fmt, 12);
+            isFloat = Marshal.ReadInt16(fmt, 14) == 32; // shared-mode mix formats are 32-bit float
             client = Wasapi.Client(d.Id);
-            // Windows converts the source's format (rate, channels) to whatever this device uses.
-            client.Initialize(0, Wasapi.AutoConvertPcm | Wasapi.SrcDefaultQuality, 1000000, 0, fmt, IntPtr.Zero); // 100 ms buffer
+            // Windows converts the source's format (rate, channels) to whatever this device uses. 1 s buffer: room for the delay.
+            client.Initialize(0, Wasapi.AutoConvertPcm | Wasapi.SrcDefaultQuality, 10000000, 0, fmt, IntPtr.Zero);
             uint s;
             client.GetBufferSize(out s);
-            size = s;
-            cushion = Math.Min(size / 2, (uint)(rate * 40 / 1000)); // 40 ms
+            size = (int)s;
             render = Wasapi.Service<IAudioRenderClient>(client, Wasapi.IidRenderClient);
+            clock = Wasapi.Service<IAudioClock>(client, Wasapi.IidAudioClock);
+            ulong freq;
+            clock.GetFrequency(out freq);
+            clockFreq = freq;
             client.Start();
         }
 
-        public void Write(IntPtr src, uint frames, bool silent)
+        static double Now() { return Stopwatch.GetTimestamp() * 1e7 / Stopwatch.Frequency; } // 100 ns units, like Windows' audio timestamps
+
+        // packetTime: when the source captured this packet. Each speaker is steered so a sample plays BaseMs + Delay after it
+        // was captured; every speaker gets the same packets, so they play together.
+        public void Write(IntPtr src, int n, bool silent, ulong packetTime)
         {
-            uint pad;
-            client.GetCurrentPadding(out pad);
-            if (pad == 0) // starved (start, or audio resumed): lead with a little silence so packet timing jitter can't crackle
+            uint p;
+            client.GetCurrentPadding(out p);
+            ulong pos, posTime;
+            clock.GetPosition(out pos, out posTime);
+            double now = Now();
+            double played = (pos / clockFreq + (now - posTime) / 1e7) * rate; // frames played by now, smooth (padding moves in 10 ms steps)
+            double fill;
+            if (p == 0) // start, or the source went quiet and this speaker ran dry: count afresh
             {
-                Put(IntPtr.Zero, cushion, true);
-                pad = cushion;
+                written = (long)played;
+                offset = double.MaxValue;
+                fill = 0;
             }
-            // shortcut: device clocks drift apart slowly; when this buffer fills the excess is dropped (a tiny skip every
-            // ~15+ minutes of continuous audio). A drift-correcting resampler would fix that if it ever bothers anyone.
-            uint n = Math.Min(frames, size - pad);
-            if (n > 0) Put(src, n, silent);
+            else
+            {
+                double ahead = written - played;
+                offset = Math.Min(offset, ahead - p); // the device's own fixed pipeline delay (smallest gap seen)
+                fill = ahead - offset;
+            }
+            int delay = Dev.Delay;
+            double age = packetTime == 0 ? 0 : (now - packetTime) / 1e4;
+            double err = age + fill * 1000 / rate - (BaseMs + delay); // ms: positive = this packet would play late
+            int used = (int)p;
+            if (p == 0 || delay != lastDelay || Math.Abs(err) > 40)
+            {
+                // start, resume or new delay setting: jump straight there
+                int k = (int)Math.Round(Math.Abs(err) * rate / 1000);
+                if (err < 0) used += Silence(Math.Min(k, size - used - n));
+                else Skip(ref src, ref n, k);
+                avgErr = 0;
+                lastDelay = delay;
+            }
+            else
+            {
+                // Small, steady corrections for clock drift: drop or repeat a few samples (<0.2 ms), which can't be heard.
+                avgErr += (err - avgErr) * 0.1;
+                int k = Math.Min(8, (int)(Math.Abs(avgErr) * rate / 1000 / 5));
+                if (k > 0 && avgErr > 0) Skip(ref src, ref n, k);
+                else if (k > 0) used += Put(src, Math.Min(k, n), silent);
+                avgErr -= Math.Sign(avgErr) * k * 1000.0 / rate;
+            }
+            Put(src, Math.Min(n, size - used), silent);
         }
 
-        void Put(IntPtr src, uint n, bool silent)
+        void Skip(ref IntPtr src, ref int n, int k)
         {
+            k = Math.Min(k, n);
+            src = IntPtr.Add(src, k * block);
+            n -= k;
+        }
+
+        int Silence(int n)
+        {
+            if (n <= 0) return 0;
             IntPtr dst;
-            render.GetBuffer(n, out dst);
-            if (!silent) Wasapi.Copy(dst, src, (IntPtr)(n * block));
-            render.ReleaseBuffer(n, silent ? 2u : 0u);
+            render.GetBuffer((uint)n, out dst);
+            render.ReleaseBuffer((uint)n, 2); // AUDCLNT_BUFFERFLAGS_SILENT
+            written += n;
+            return n;
+        }
+
+        int Put(IntPtr src, int n, bool silent)
+        {
+            float gain = Dev.Gain;
+            if (silent || gain <= 0) return Silence(n);
+            if (n <= 0) return 0;
+            IntPtr dst;
+            render.GetBuffer((uint)n, out dst);
+            if (gain >= 1 || !isFloat) Wasapi.Copy(dst, src, (IntPtr)(n * block));
+            else
+            {
+                int k = n * channels;
+                if (scratch.Length < k) scratch = new float[k];
+                Marshal.Copy(src, scratch, 0, k);
+                for (int i = 0; i < k; i++) scratch[i] *= gain;
+                Marshal.Copy(scratch, 0, dst, k);
+            }
+            render.ReleaseBuffer((uint)n, 0);
+            written += n;
+            return n;
         }
 
         public void Dispose()
@@ -224,35 +353,39 @@ namespace AndyAudio
     class MainForm : Form
     {
         readonly ComboBox source = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
-        readonly CheckedListBox targets = new CheckedListBox { CheckOnClick = true, Dock = DockStyle.Fill, IntegralHeight = false };
+        readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 4, AutoSize = true, Dock = DockStyle.Top };
         readonly Button go = new Button { Text = "Start", AutoSize = true };
         readonly Button refresh = new Button { Text = "Refresh devices", AutoSize = true };
-        readonly Label status = new Label { AutoSize = true, Text = "Pair your Bluetooth speakers/headphones in Windows first.", Margin = new Padding(3, 8, 3, 3) };
+        readonly Label status = new Label { AutoSize = true, Margin = new Padding(3, 8, 3, 3), MaximumSize = new Size(570, 0),
+            Text = "Tick your speakers and press Start. They all get the same copy, so they play in sync." };
         readonly Router router = new Router();
+        readonly Dictionary<string, Device> known = new Dictionary<string, Device>();
+        readonly List<CheckBox> checks = new List<CheckBox>();
+        List<Device> devices = new List<Device>();
+        Takeover takeover;
 
         public MainForm()
         {
             Text = "AndyAudio";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(420, 380);
-            MinimumSize = new Size(360, 320);
+            ClientSize = new Size(600, 500);
+            MinimumSize = new Size(480, 340);
             Icon = SystemIcons.Application;
 
+            var list = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BorderStyle = BorderStyle.FixedSingle };
+            list.Controls.Add(rows);
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
             buttons.Controls.Add(go);
             buttons.Controls.Add(refresh);
             var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(10) };
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.Controls.Add(new Label { AutoSize = true, Text = "Take the sound from (what Windows plays to):" });
+            for (int i = 0; i < 6; i++) grid.RowStyles.Add(new RowStyle(i == 1 ? SizeType.Percent : SizeType.AutoSize, 100));
+            grid.Controls.Add(new Label { AutoSize = true, Text = "Speakers to play on:" });
+            grid.Controls.Add(list);
+            grid.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size(570, 0), Margin = new Padding(3, 12, 3, 3),
+                Text = "Spare output to borrow. Windows plays into it while AndyAudio runs and it's muted, so pick one you " +
+                       "aren't listening to, like laptop speakers or a monitor:" });
             grid.Controls.Add(source);
-            grid.Controls.Add(new Label { AutoSize = true, Text = "Also play it on:", Margin = new Padding(3, 12, 3, 3) });
-            grid.Controls.Add(targets);
             grid.Controls.Add(buttons);
             grid.Controls.Add(status);
             Controls.Add(grid);
@@ -261,33 +394,75 @@ namespace AndyAudio
             refresh.Click += delegate { LoadDevices(); };
             router.OnStatus = s =>
             {
-                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => { status.Text = s; SyncButtons(); }));
+                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => { status.Text = s; SyncUi(); }));
             };
-            FormClosing += delegate { router.Stop(); };
+            FormClosing += delegate { router.Stop(); EndTakeover(); };
+            AppDomain.CurrentDomain.UnhandledException += delegate { EndTakeover(); };
             LoadDevices();
         }
 
         void LoadDevices()
         {
-            var keep = new HashSet<string>(targets.CheckedItems.Cast<Device>().Select(d => d.Id));
             var oldSource = source.SelectedItem as Device;
-            source.Items.Clear();
-            targets.Items.Clear();
             try
             {
-                string def = oldSource != null ? oldSource.Id : Wasapi.DefaultId(Wasapi.Render);
-                foreach (var d in Wasapi.Devices(Wasapi.Render))
+                devices = Wasapi.Devices(Wasapi.Render).Select(d =>
                 {
-                    source.Items.Add(d);
-                    if (d.Id == def) source.SelectedItem = d;
-                    targets.Items.Add(d, keep.Contains(d.Id));
-                }
+                    Device k;
+                    if (!known.TryGetValue(d.Id, out k)) known[d.Id] = k = d;
+                    k.Name = d.Name;
+                    return k;
+                }).ToList();
             }
             catch (Exception e)
             {
+                devices = new List<Device>();
                 status.Text = "No sound devices found (" + e.Message + ")";
             }
-            if (source.SelectedIndex < 0 && source.Items.Count > 0) source.SelectedIndex = 0;
+
+            rows.SuspendLayout();
+            rows.Controls.Clear();
+            checks.Clear();
+            rows.Controls.Add(new Label { AutoSize = true, Text = "" });
+            rows.Controls.Add(new Label { AutoSize = true, Text = "Volume" }, 1, 0);
+            rows.Controls.Add(new Label { AutoSize = true, Text = "" }, 2, 0);
+            rows.Controls.Add(new Label { AutoSize = true, Text = "Delay (ms)" }, 3, 0);
+            foreach (var d in devices) AddRow(d);
+            rows.ResumeLayout();
+
+            source.Items.Clear();
+            source.Items.AddRange(devices.ToArray());
+            string def = null;
+            try { def = Wasapi.DefaultId(Wasapi.Render); } catch (Exception) { }
+            var pick = devices.FirstOrDefault(d => oldSource != null && d.Id == oldSource.Id && !d.Checked)
+                       ?? devices.FirstOrDefault(d => d.Id == def && !d.Checked)
+                       ?? devices.FirstOrDefault(d => !d.Checked);
+            if (pick != null) source.SelectedItem = pick;
+        }
+
+        void AddRow(Device d)
+        {
+            var check = new CheckBox { Text = d.Name, AutoSize = true, Checked = d.Checked, Anchor = AnchorStyles.Left };
+            var vol = new TrackBar { Minimum = 0, Maximum = 100, Value = d.Volume, TickStyle = TickStyle.None, AutoSize = false,
+                                     Height = 26, Width = 140, SmallChange = 5, LargeChange = 10, Anchor = AnchorStyles.Left };
+            var pct = new Label { AutoSize = true, Text = d.Volume + "%", Anchor = AnchorStyles.Left, MinimumSize = new Size(40, 0) };
+            var delay = new NumericUpDown { Minimum = 0, Maximum = 500, Increment = 10, Value = d.Delay, Width = 64, Anchor = AnchorStyles.Left };
+            check.CheckedChanged += delegate
+            {
+                d.Checked = check.Checked;
+                if (d.Checked && source.SelectedItem == d) // a speaker can't also be the muted source
+                {
+                    var other = devices.FirstOrDefault(x => !x.Checked);
+                    source.SelectedItem = other;
+                }
+            };
+            vol.ValueChanged += delegate { d.Volume = vol.Value; pct.Text = vol.Value + "%"; };
+            delay.ValueChanged += delegate { d.Delay = (int)delay.Value; };
+            rows.Controls.Add(check);
+            rows.Controls.Add(vol);
+            rows.Controls.Add(pct);
+            rows.Controls.Add(delay);
+            checks.Add(check);
         }
 
         void Toggle()
@@ -295,25 +470,38 @@ namespace AndyAudio
             if (router.Running)
             {
                 router.Stop();
-                SyncButtons();
+                EndTakeover();
+                SyncUi();
                 return;
             }
             var src = source.SelectedItem as Device;
-            var outs = targets.CheckedItems.Cast<Device>().Where(d => src == null || d.Id != src.Id).ToList();
-            if (src == null || outs.Count == 0)
+            var outs = devices.Where(d => d.Checked).ToList();
+            if (outs.Count == 0) { status.Text = "Tick at least one speaker."; return; }
+            if (src == null) { status.Text = "Pick a spare output to borrow at the bottom."; return; }
+            if (outs.Contains(src))
             {
-                status.Text = "Tick at least one device other than the source.";
+                status.Text = src.Name + " is ticked, so it can't also be the spare output. Pick another one at the bottom.";
                 return;
             }
+            try { takeover = new Takeover(src.Id); }
+            catch (Exception e) { status.Text = "Couldn't switch Windows to " + src.Name + ": " + e.Message; return; }
             status.Text = "Starting...";
             router.Start(src.Id, outs);
-            SyncButtons();
+            SyncUi();
         }
 
-        void SyncButtons()
+        void EndTakeover()
         {
+            if (takeover != null) takeover.Undo();
+            takeover = null;
+        }
+
+        void SyncUi()
+        {
+            if (!router.Running) EndTakeover(); // also covers the router stopping by itself (source unplugged)
             go.Text = router.Running ? "Stop" : "Start";
-            source.Enabled = targets.Enabled = refresh.Enabled = !router.Running;
+            source.Enabled = refresh.Enabled = !router.Running;
+            foreach (var c in checks) c.Enabled = !router.Running; // volume and delay stay live
         }
 
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -328,9 +516,10 @@ namespace AndyAudio
         }
     }
 
-    // ---- Windows Core Audio COM interfaces (only the methods used, in vtable order) ----
+    // ---- Windows Core Audio COM interfaces (methods in vtable order; _n are slots we never call) ----
 
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
 
     [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Fmt; public int Pid; }
 
@@ -367,6 +556,21 @@ namespace AndyAudio
         void GetValue(ref PropKey key, out PropVariant value);
     }
 
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); void _10();
+        void SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+        void GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9();
+        void SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioClient
     {
@@ -390,6 +594,13 @@ namespace AndyAudio
         void GetBuffer(out IntPtr data, out uint frames, out uint flags, out ulong devicePosition, out ulong qpcPosition);
         void ReleaseBuffer(uint frames);
         void GetNextPacketSize(out uint frames);
+    }
+
+    [ComImport, Guid("CD63314F-3FBA-4a1b-812C-EF96358728E7"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioClock
+    {
+        void GetFrequency(out ulong frequency);
+        void GetPosition(out ulong position, out ulong qpcPosition);
     }
 
     [ComImport, Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
