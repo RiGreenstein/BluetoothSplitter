@@ -57,6 +57,20 @@ namespace AndyAudio
 
             if (args.Length > 2) SyncCheck(src, dst, Find(Wasapi.Render, args[2]));
 
+            // A spare output left at low volume used to make every speaker quiet (the capture is scaled by its volume).
+            float level0;
+            Guid none0 = Guid.Empty;
+            Wasapi.Volume(src.Id).GetMasterVolumeLevelScalar(out level0);
+            Wasapi.Volume(src.Id).SetMasterVolumeLevelScalar(0.05f, ref none0);
+            var low = new Takeover(src.Id);
+            Measure(src, dst, dst, out rms, out at);
+            low.Undo();
+            float levelAfter;
+            Wasapi.Volume(src.Id).GetMasterVolumeLevelScalar(out levelAfter);
+            Wasapi.Volume(src.Id).SetMasterVolumeLevelScalar(level0, ref none0);
+            Check(string.Format("spare output at 5% volume: speakers still get full level ({0:F4})", rms), rms > 0.33);
+            Check(string.Format("spare output volume put back afterwards ({0:F2})", levelAfter), Math.Abs(levelAfter - 0.05f) < 0.01);
+
             string before = Wasapi.DefaultId(Wasapi.Render);
             bool muteBefore = Muted(src.Id);
             var t = new Takeover(src.Id);

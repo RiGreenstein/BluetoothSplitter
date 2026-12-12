@@ -106,6 +106,7 @@ namespace AndyAudio
     {
         readonly string source, oldDefault;
         readonly bool oldMute;
+        readonly float oldLevel;
         readonly MuteGuard guard;
         IAudioEndpointVolume vol;
 
@@ -117,6 +118,10 @@ namespace AndyAudio
             vol.GetMute(out oldMute);
             Guid g = Guid.Empty;
             vol.SetMute(true, ref g); // mute first so nothing blares out of it when Windows switches over
+            // On most devices the captured sound is scaled by the output's own volume (mute is ignored, volume is not):
+            // a spare output left at 30% or 0% would make every speaker quiet or silent. So turn it up while it is muted.
+            vol.GetMasterVolumeLevelScalar(out oldLevel);
+            vol.SetMasterVolumeLevelScalar(1f, ref g);
             // It is now Windows' output, so the volume keys and taskbar slider act on it, and Windows unmutes an output
             // whenever its volume is changed. Re-mute at once; the volume change itself still scales what the speakers get.
             guard = new MuteGuard(sourceId);
@@ -134,7 +139,13 @@ namespace AndyAudio
                 if (oldDefault != source && Wasapi.DefaultId(Wasapi.Render) == source) Wasapi.SetDefault(oldDefault);
             }
             catch (Exception) { } // old device gone (e.g. speaker switched off): Windows picks one itself
-            try { Guid g = Guid.Empty; vol.SetMute(oldMute, ref g); } catch (Exception) { }
+            try
+            {
+                Guid g = Guid.Empty;
+                vol.SetMasterVolumeLevelScalar(oldLevel, ref g); // volume back down before it can make a sound again
+                vol.SetMute(oldMute, ref g);
+            }
+            catch (Exception) { }
             vol = null;
         }
     }
@@ -163,6 +174,7 @@ namespace AndyAudio
         volatile bool running;
         Thread thread;
         public Action<string> OnStatus = delegate { };
+        public volatile float Level; // loudest captured sample since the UI last reset it: shows whether sound is arriving
         public bool Running { get { return running; } }
 
         public void Start(string sourceId, List<Device> outputs)
@@ -190,6 +202,9 @@ namespace AndyAudio
                 cap.GetMixFormat(out fmt);
                 cap.Initialize(0, Wasapi.Loopback, 2000000, 0, fmt, IntPtr.Zero); // 200 ms capture buffer
                 var cc = Wasapi.Service<IAudioCaptureClient>(cap, Wasapi.IidCaptureClient);
+                int channels = Marshal.ReadInt16(fmt, 2);
+                bool isFloat = Marshal.ReadInt16(fmt, 14) == 32;
+                var peek = new float[0];
 
                 var failed = new List<string>();
                 foreach (var d in devices)
@@ -214,6 +229,15 @@ namespace AndyAudio
                         ulong pos, qpc;
                         cc.GetBuffer(out data, out frames, out flags, out pos, out qpc);
                         bool silent = (flags & 2) != 0;
+                        if (!silent && isFloat)
+                        {
+                            int k = (int)frames * channels;
+                            if (peek.Length < k) peek = new float[k];
+                            Marshal.Copy(data, peek, 0, k);
+                            float peak = Level;
+                            for (int i = 0; i < k; i++) peak = Math.Max(peak, Math.Abs(peek[i]));
+                            Level = peak;
+                        }
                         for (int i = outs.Count - 1; i >= 0; i--)
                         {
                             try { outs[i].Write(data, (int)frames, silent, qpc); }
@@ -382,6 +406,10 @@ namespace AndyAudio
         readonly Button refresh = new Button { Text = "Refresh devices", AutoSize = true };
         readonly Label status = new Label { AutoSize = true, Margin = new Padding(3, 8, 3, 3), MaximumSize = new Size(570, 0),
             Text = "Tick your speakers and press Start. They all get the same copy, so they play in sync." };
+        readonly ProgressBar meter = new ProgressBar { Width = 90, Height = 14, Margin = new Padding(12, 9, 3, 3) };
+        readonly Label meterText = new Label { AutoSize = true, Margin = new Padding(3, 8, 3, 3) };
+        readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 100 };
+        int quietTicks;
         readonly Router router = new Router();
         readonly Dictionary<string, Device> known = new Dictionary<string, Device>();
         readonly List<CheckBox> checks = new List<CheckBox>();
@@ -402,6 +430,8 @@ namespace AndyAudio
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
             buttons.Controls.Add(go);
             buttons.Controls.Add(refresh);
+            buttons.Controls.Add(meter);
+            buttons.Controls.Add(meterText);
             var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(10) };
             for (int i = 0; i < 6; i++) grid.RowStyles.Add(new RowStyle(i == 1 ? SizeType.Percent : SizeType.AutoSize, 100));
             grid.Controls.Add(new Label { AutoSize = true, Text = "Speakers to play on:" });
@@ -420,6 +450,8 @@ namespace AndyAudio
             {
                 if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => { status.Text = s; SyncUi(); }));
             };
+            tick.Tick += delegate { ShowLevel(); };
+            tick.Start();
             FormClosing += delegate { router.Stop(); EndTakeover(); };
             AppDomain.CurrentDomain.UnhandledException += delegate { EndTakeover(); };
             LoadDevices();
@@ -512,6 +544,18 @@ namespace AndyAudio
             status.Text = "Starting...";
             router.Start(src.Id, outs);
             SyncUi();
+        }
+
+        // Shows whether Windows' sound is reaching AndyAudio at all, to tell "nothing captured" from "speaker not playing".
+        void ShowLevel()
+        {
+            float level = router.Level;
+            router.Level = 0;
+            bool on = router.Running;
+            meter.Value = on ? Math.Min(100, (int)(Math.Sqrt(level) * 100)) : 0;
+            quietTicks = on && level < 0.0005f ? quietTicks + 1 : 0;
+            meterText.Text = !on ? "" : quietTicks < 30 ? "sound from Windows" :
+                "no sound from Windows right now (if something is playing, restart that app)";
         }
 
         void EndTakeover()

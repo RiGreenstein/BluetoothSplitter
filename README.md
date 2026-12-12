@@ -17,6 +17,14 @@ Play your PC's sound on two or more Bluetooth speakers or headphones at once, in
 5. Press **Start**. Leave the window open (minimise it) while you listen. **Stop** or closing the window puts your
    Windows output and the spare output's mute back the way they were.
 
+The bar next to the buttons shows whether Windows' sound is reaching AndyAudio. If it moves but a speaker is silent,
+check that speaker's own volume in Windows. If it stays empty while something is playing, restart the app that is playing
+(a few apps keep using the old output). A Bluetooth headset can appear twice: tick the plain one, not "Hands-Free".
+
+While it runs, AndyAudio turns the spare output up to 100% (it is muted, so you hear nothing from it) because Windows
+scales the captured sound by that output's volume; a spare left at a low volume used to make every speaker quiet or
+silent. The old volume comes back on Stop.
+
 AndyAudio keeps the spare output muted the whole time (Windows unmutes an output when you change its volume, so AndyAudio
 mutes it straight back). Your keyboard volume keys and the taskbar slider then act as a master volume for all the
 speakers. Volume sliders and delays work while it's playing. If a speaker turns off, the rest keep playing. If you connect a
