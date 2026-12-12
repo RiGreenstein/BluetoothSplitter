@@ -24,10 +24,6 @@ check that speaker's own volume in Windows. If it stays empty while something is
 **Still silent?** Press **Copy info** while it is running and something is playing, then paste the text into a
 [new issue](../../issues/new). It lists the devices, their Windows volume and mute, and what AndyAudio sent to each speaker.
 
-While it runs, AndyAudio turns the spare output up to 100% (it is muted, so you hear nothing from it) because Windows
-scales the captured sound by that output's volume; a spare left at a low volume used to make every speaker quiet or
-silent. The old volume comes back on Stop.
-
 AndyAudio keeps the spare output muted the whole time (Windows unmutes an output when you change its volume, so AndyAudio
 mutes it straight back). Your keyboard volume keys and the taskbar slider then act as a master volume for all the
 speakers. Volume sliders and delays work while it's playing. If a speaker turns off, the rest keep playing. If you connect a
@@ -53,6 +49,12 @@ checks level, volume, delay, that two speakers stay in step, and that Windows' o
 
 ## How it works
 
-Windows Audio Session API (WASAPI) loopback capture of the muted spare output (loopback ignores mute), written in shared
-mode to each speaker. Each speaker's buffer is steered, using its device clock, so every sample plays a fixed time after
-it was captured; clock drift is corrected by dropping or repeating a few samples at a time, which can't be heard.
+AndyAudio captures what every other program plays (Windows' per-process loopback capture, excluding itself), which is
+taken before any device's volume, mute or driver processing. It writes that to each speaker in shared mode. Each speaker's
+buffer is steered, using its device clock, so every sample plays a fixed time after it was captured; clock drift is
+corrected by dropping or repeating a few samples at a time, which can't be heard. The spare output only exists to give
+Windows somewhere silent to play; its volume is read and applied as the master volume.
+
+On Windows versions before Windows 10 2004 it falls back to capturing the spare output itself. Some audio drivers
+(certain Realtek and Intel ones) silence that capture while the output is muted, which is why the per-process capture is
+used wherever it exists.

@@ -96,6 +96,69 @@ namespace AndyAudio
             return (T)o;
         }
 
+        // Captures what every other program plays, tapped before any device's volume, mute or driver processing, so it
+        // still works on PCs whose audio driver silences device capture while the device is muted (some Realtek and
+        // Intel drivers). Our own output is excluded, so nothing feeds back. Needs Windows 10 version 2004 or later.
+        public static IAudioClient AppCapture(out IntPtr fmt)
+        {
+            fmt = IntPtr.Zero;
+            IntPtr blob = Marshal.AllocHGlobal(12), pv = Marshal.AllocHGlobal(24);
+            try
+            {
+                Marshal.WriteInt32(blob, 0, 1); // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+                Marshal.WriteInt32(blob, 4, Process.GetCurrentProcess().Id);
+                Marshal.WriteInt32(blob, 8, 1); // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                for (int i = 0; i < 24; i++) Marshal.WriteByte(pv, i, 0);
+                Marshal.WriteInt16(pv, 0, 65); // PROPVARIANT VT_BLOB: size, then pointer
+                Marshal.WriteInt32(pv, 8, 12);
+                Marshal.WriteIntPtr(pv, 8 + IntPtr.Size, blob);
+                var done = new ActivationDone();
+                IActivateAudioInterfaceAsyncOperation op;
+                ActivateAudioInterfaceAsync("VAD\\Process_Loopback", IidAudioClient, pv, done, out op);
+                if (!done.Event.WaitOne(3000)) throw new TimeoutException();
+                int hr;
+                object o;
+                op.GetActivateResult(out hr, out o);
+                if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+                var client = (IAudioClient)o;
+                // This capture has no format of its own: ask for 48 kHz stereo 32-bit float (a plain WAVEFORMATEX).
+                fmt = Marshal.AllocCoTaskMem(18);
+                Marshal.WriteInt16(fmt, 0, 3);
+                Marshal.WriteInt16(fmt, 2, 2);
+                Marshal.WriteInt32(fmt, 4, 48000);
+                Marshal.WriteInt32(fmt, 8, 48000 * 8);
+                Marshal.WriteInt16(fmt, 12, 8);
+                Marshal.WriteInt16(fmt, 14, 32);
+                Marshal.WriteInt16(fmt, 16, 0);
+                client.Initialize(0, Loopback | AutoConvertPcm | SrcDefaultQuality, 2000000, 0, fmt, IntPtr.Zero);
+                return client;
+            }
+            catch (Exception)
+            {
+                if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
+                fmt = IntPtr.Zero;
+                throw;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(blob);
+                Marshal.FreeHGlobal(pv);
+            }
+        }
+
+        // How much Windows would attenuate this output at its current volume setting (1 = full).
+        public static float Gain(IAudioEndpointVolume v)
+        {
+            float scalar, db;
+            v.GetMasterVolumeLevelScalar(out scalar);
+            if (scalar <= 0) return 0;
+            v.GetMasterVolumeLevel(out db);
+            return (float)Math.Pow(10, db / 20);
+        }
+
+        [DllImport("Mmdevapi.dll", ExactSpelling = true, PreserveSig = false)]
+        static extern void ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path, [MarshalAs(UnmanagedType.LPStruct)] Guid iid,
+            IntPtr activationParams, IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
         [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
         [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] public static extern void Copy(IntPtr dst, IntPtr src, IntPtr bytes);
         [DllImport("winmm.dll")] public static extern int timeBeginPeriod(int ms);
@@ -121,12 +184,13 @@ namespace AndyAudio
             vol.GetMute(out oldMute);
             Guid g = Guid.Empty;
             vol.SetMute(true, ref g); // mute first so nothing blares out of it when Windows switches over
-            // On most devices the captured sound is scaled by the output's own volume (mute is ignored, volume is not):
-            // a spare output left at 30% or 0% would make every speaker quiet or silent. So turn it up while it is muted.
+            // Its volume is Windows' volume while we run, and acts as the master volume for the speakers (see MuteGuard).
+            // Start at 100% (it is muted) so a spare output left at 30% or 0% doesn't make every speaker quiet or silent.
             vol.GetMasterVolumeLevelScalar(out oldLevel);
             vol.SetMasterVolumeLevelScalar(1f, ref g);
+            Router.Master = 1;
             // It is now Windows' output, so the volume keys and taskbar slider act on it, and Windows unmutes an output
-            // whenever its volume is changed. Re-mute at once; the volume change itself still scales what the speakers get.
+            // whenever its volume is changed. The guard re-mutes it at once and passes the new volume on as the master.
             guard = new MuteGuard(sourceId);
             vol.RegisterControlChangeNotify(guard);
             if (oldDefault != source) Wasapi.SetDefault(source);
@@ -150,6 +214,7 @@ namespace AndyAudio
             }
             catch (Exception) { }
             vol = null;
+            Router.Master = 1;
         }
     }
 
@@ -161,12 +226,20 @@ namespace AndyAudio
 
         public int OnNotify(IntPtr data)
         {
-            bool muted = Marshal.ReadInt32(data, 16) != 0; // AUDIO_VOLUME_NOTIFICATION_DATA: Guid, then BOOL bMuted
-            if (!muted) // don't call back into Windows from inside its notification: re-mute from a pool thread
-                ThreadPool.QueueUserWorkItem(delegate
+            // Don't call back into Windows from inside its notification: do the work from a pool thread.
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
                 {
-                    try { Guid g = Guid.Empty; Wasapi.Volume(id).SetMute(true, ref g); } catch (Exception) { }
-                });
+                    var v = Wasapi.Volume(id);
+                    bool muted;
+                    v.GetMute(out muted);
+                    Guid g = Guid.Empty;
+                    if (!muted) v.SetMute(true, ref g);
+                    Router.Master = Wasapi.Gain(v);
+                }
+                catch (Exception) { }
+            });
             return 0;
         }
     }
@@ -181,10 +254,18 @@ namespace AndyAudio
         volatile Output[] live = new Output[0];
         long statPackets, statSilentPackets;
         float statPeak;
+        string mode = "not started";
+        public static bool ForceDeviceCapture = false; // tests only: use the old device capture
+        public static volatile float Master = 1;  // Windows' volume while running, set by Takeover and MuteGuard
+        static volatile bool masterApplies;
+        // App capture ignores the spare output's volume, so we apply it; device capture already comes scaled by it.
+        public static float MasterGain { get { return masterApplies ? Master : 1f; } }
+        public string Mode { get { return mode; } }
 
         public string Info()
         {
-            return string.Format("capture: packets {0}, flagged silent {1}, loudest sample ever {2:F3}\r\n", statPackets, statSilentPackets, statPeak) +
+            return string.Format("capture ({3}): packets {0}, flagged silent {1}, loudest sample ever {2:F3}, master volume {4:F2}\r\n",
+                       statPackets, statSilentPackets, statPeak, mode, MasterGain) +
                    string.Join("\r\n", live.Select(o => "  " + o.Info()));
         }
         public bool Running { get { return running; } }
@@ -210,9 +291,20 @@ namespace AndyAudio
             string end = "Stopped.";
             try
             {
-                cap = Wasapi.Client(sourceId);
-                cap.GetMixFormat(out fmt);
-                cap.Initialize(0, Wasapi.Loopback, 2000000, 0, fmt, IntPtr.Zero); // 200 ms capture buffer
+                string why = "forced";
+                if (!ForceDeviceCapture)
+                {
+                    try { cap = Wasapi.AppCapture(out fmt); }
+                    catch (Exception e) { why = e.Message.Trim(); }
+                }
+                masterApplies = cap != null;
+                mode = cap != null ? "apps" : "device, because app capture failed: " + why;
+                if (cap == null) // older Windows: capture the spare output itself (silent on drivers that mute it)
+                {
+                    cap = Wasapi.Client(sourceId);
+                    cap.GetMixFormat(out fmt);
+                    cap.Initialize(0, Wasapi.Loopback, 2000000, 0, fmt, IntPtr.Zero); // 200 ms capture buffer
+                }
                 var cc = Wasapi.Service<IAudioCaptureClient>(cap, Wasapi.IidCaptureClient);
                 int channels = Marshal.ReadInt16(fmt, 2);
                 bool isFloat = Marshal.ReadInt16(fmt, 14) == 32;
@@ -419,7 +511,7 @@ namespace AndyAudio
 
         int Put(IntPtr src, int n, bool silent)
         {
-            float gain = Dev.Gain;
+            float gain = Dev.Gain * Router.MasterGain;
             if (silent || gain <= 0) return Silence(n);
             if (n <= 0) return 0;
             IntPtr dst;
@@ -466,7 +558,7 @@ namespace AndyAudio
 
         public MainForm()
         {
-            Text = "AndyAudio 1.4";
+            Text = "AndyAudio 1.5";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(600, 500);
@@ -714,11 +806,33 @@ namespace AndyAudio
         void UnregisterControlChangeNotify(IAudioEndpointVolumeCallback callback);
         void _2(); void _3();
         void SetMasterVolumeLevelScalar(float level, ref Guid context);
-        void _5();
+        void GetMasterVolumeLevel(out float decibels);
         void GetMasterVolumeLevelScalar(out float level);
         void _7(); void _8(); void _9(); void _10();
         void SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
         void GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IActivateAudioInterfaceCompletionHandler
+    {
+        void ActivateCompleted(IActivateAudioInterfaceAsyncOperation operation);
+    }
+
+    [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IActivateAudioInterfaceAsyncOperation
+    {
+        void GetActivateResult(out int result, [MarshalAs(UnmanagedType.IUnknown)] out object activated);
+    }
+
+    [ComImport, Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IAgileObject { }
+
+    // Windows calls this from its own thread when the capture is ready; it must be callable from any thread (agile).
+    public class ActivationDone : IActivateAudioInterfaceCompletionHandler, IAgileObject
+    {
+        public readonly ManualResetEvent Event = new ManualResetEvent(false);
+        public void ActivateCompleted(IActivateAudioInterfaceAsyncOperation operation) { Event.Set(); }
     }
 
     [ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

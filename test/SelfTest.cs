@@ -29,6 +29,13 @@ namespace AndyAudio
         static int Main(string[] args)
         {
             Wasapi.timeBeginPeriod(1);
+            if (args[0] == "--tone") // helper mode: just play the test tone (run as a separate program, see AppCaptureCheck)
+            {
+                Tone(Find(Wasapi.Render, args[1]).Id, 2500, new ManualResetEvent(true));
+                return 0;
+            }
+            // These checks play their tone from this program, which app capture leaves out on purpose: use device capture.
+            Router.ForceDeviceCapture = true;
             var src = Find(Wasapi.Render, args[0]);
             var dst = Find(Wasapi.Render, args[1]);
             Console.WriteLine("source {0} -> target {1}", src.Name, dst.Name);
@@ -94,6 +101,9 @@ namespace AndyAudio
             Check("spare was already Windows' output: Stop moves Windows to a speaker instead", Wasapi.DefaultId(Wasapi.Render) == dst.Id);
             Wasapi.SetDefault(before);
 
+            Router.ForceDeviceCapture = false;
+            AppCaptureCheck(src, dst);
+
             Console.WriteLine(ok ? "PASS" : "FAIL");
             return ok ? 0 : 1;
         }
@@ -138,6 +148,43 @@ namespace AndyAudio
 
         [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, int flags, IntPtr extra);
         static void Key(byte vk) { keybd_event(vk, 0, 0, IntPtr.Zero); keybd_event(vk, 0, 2, IntPtr.Zero); }
+
+        // The real setup: spare output muted by Takeover, sound coming from another program, captured from the apps.
+        // Some audio drivers silence device capture while the device is muted; app capture must not care about the
+        // spare's mute or volume, and the spare's volume must work as the master volume.
+        static void AppCaptureCheck(Device src, Device dst)
+        {
+            var take = new Takeover(src.Id);
+            var router = new Router();
+            router.Start(src.Id, new List<Device> { dst });
+            Thread.Sleep(400);
+            Check("captures from the apps, not the device (" + router.Mode + ")", router.Mode == "apps");
+            double rms = ExternalTone(src, dst);
+            Check(string.Format("muted spare: another program's sound reaches the speaker at full level ({0:F4})", rms), rms > 0.33);
+
+            var vol = Wasapi.Volume(src.Id);
+            Guid none = Guid.Empty;
+            vol.SetMasterVolumeLevelScalar(0.5f, ref none); // what a volume key press does
+            Thread.Sleep(400);
+            double want = 0.3536 * Wasapi.Gain(vol);
+            rms = ExternalTone(src, dst);
+            Check(string.Format("Windows volume at 50% works as master volume: level {0:F4} (expect {1:F4})", rms, want), Math.Abs(rms - want) < 0.02 && want < 0.3);
+            Check("spare still muted after the volume change", Muted(src.Id));
+            router.Stop();
+            take.Undo();
+        }
+
+        // Starts this exe again through WMI (so it is not our child: our own process tree is excluded from app capture)
+        // to play the tone into src, and returns the level Windows sends to dst.
+        static double ExternalTone(Device src, Device dst)
+        {
+            string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            new System.Management.ManagementClass("Win32_Process").InvokeMethod("Create",
+                new object[] { "\"" + exe + "\" --tone \"" + src.Name + "\"", null, null, 0 });
+            double rms, at;
+            Record(dst.Id, true, 3000, null, out rms, out at);
+            return rms;
+        }
 
         static bool Muted(string id)
         {
