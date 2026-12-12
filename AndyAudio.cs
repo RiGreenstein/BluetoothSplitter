@@ -101,11 +101,12 @@ namespace AndyAudio
         [DllImport("winmm.dll")] public static extern int timeBeginPeriod(int ms);
     }
 
-    // Points Windows at the source device and mutes it; Undo puts both back. Runs on the UI thread.
+    // Points Windows at the source device and keeps it muted; Undo puts both back.
     class Takeover
     {
         readonly string source, oldDefault;
         readonly bool oldMute;
+        readonly MuteGuard guard;
         IAudioEndpointVolume vol;
 
         public Takeover(string sourceId)
@@ -116,12 +117,17 @@ namespace AndyAudio
             vol.GetMute(out oldMute);
             Guid g = Guid.Empty;
             vol.SetMute(true, ref g); // mute first so nothing blares out of it when Windows switches over
+            // It is now Windows' output, so the volume keys and taskbar slider act on it, and Windows unmutes an output
+            // whenever its volume is changed. Re-mute at once; the volume change itself still scales what the speakers get.
+            guard = new MuteGuard(sourceId);
+            vol.RegisterControlChangeNotify(guard);
             if (oldDefault != source) Wasapi.SetDefault(source);
         }
 
         public void Undo()
         {
             if (vol == null) return;
+            try { vol.UnregisterControlChangeNotify(guard); } catch (Exception) { }
             try
             {
                 // Only switch back if the user hasn't picked another output themselves meanwhile.
@@ -130,6 +136,24 @@ namespace AndyAudio
             catch (Exception) { } // old device gone (e.g. speaker switched off): Windows picks one itself
             try { Guid g = Guid.Empty; vol.SetMute(oldMute, ref g); } catch (Exception) { }
             vol = null;
+        }
+    }
+
+    // Called by Windows (on its own thread) whenever the borrowed output's volume or mute changes.
+    public class MuteGuard : IAudioEndpointVolumeCallback
+    {
+        readonly string id;
+        public MuteGuard(string deviceId) { id = deviceId; }
+
+        public int OnNotify(IntPtr data)
+        {
+            bool muted = Marshal.ReadInt32(data, 16) != 0; // AUDIO_VOLUME_NOTIFICATION_DATA: Guid, then BOOL bMuted
+            if (!muted) // don't call back into Windows from inside its notification: re-mute from a pool thread
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { Guid g = Guid.Empty; Wasapi.Volume(id).SetMute(true, ref g); } catch (Exception) { }
+                });
+            return 0;
         }
     }
 
@@ -559,9 +583,21 @@ namespace AndyAudio
     [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioEndpointVolume
     {
-        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); void _10();
+        void RegisterControlChangeNotify(IAudioEndpointVolumeCallback callback);
+        void UnregisterControlChangeNotify(IAudioEndpointVolumeCallback callback);
+        void _2(); void _3();
+        void SetMasterVolumeLevelScalar(float level, ref Guid context);
+        void _5();
+        void GetMasterVolumeLevelScalar(out float level);
+        void _7(); void _8(); void _9(); void _10();
         void SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
         void GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    [ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IAudioEndpointVolumeCallback
+    {
+        [PreserveSig] int OnNotify(IntPtr data);
     }
 
     [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

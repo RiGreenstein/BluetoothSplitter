@@ -17,10 +17,15 @@ Play your PC's sound on two or more Bluetooth speakers or headphones at once, in
 5. Press **Start**. Leave the window open (minimise it) while you listen. **Stop** or closing the window puts your
    Windows output and the spare output's mute back the way they were.
 
-Volume sliders and delays work while it's playing. If a speaker turns off, the rest keep playing. If you connect a
+AndyAudio keeps the spare output muted the whole time (Windows unmutes an output when you change its volume, so AndyAudio
+mutes it straight back). Your keyboard volume keys and the taskbar slider then act as a master volume for all the
+speakers. Volume sliders and delays work while it's playing. If a speaker turns off, the rest keep playing. If you connect a
 device after opening the app, press **Refresh devices**.
 
 ### Lining up different speakers
+
+Bluetooth itself always lags 150 to 300 ms behind the PC (the radio link and the speaker's own buffering), with or
+without AndyAudio; that's why video can look slightly ahead of the sound. AndyAudio adds about 40 ms on top.
 
 Identical speakers play in step on their own. Different models have their own Bluetooth delay (often 100 to 300 ms), so
 if one sounds behind, raise **Delay (ms)** on the *other* ones until the echo disappears.

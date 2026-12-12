@@ -62,6 +62,13 @@ namespace AndyAudio
             var t = new Takeover(src.Id);
             Check("takeover: Windows plays to the source", Wasapi.DefaultId(Wasapi.Render) == src.Id);
             Check("takeover: source muted", Muted(src.Id));
+            float level;
+            Wasapi.Volume(src.Id).GetMasterVolumeLevelScalar(out level);
+            Key(0xAF); // volume up: Windows unmutes the output it changes; AndyAudio must mute it again
+            Thread.Sleep(300);
+            Check("takeover: still muted after a volume key press", Muted(src.Id));
+            Guid none = Guid.Empty;
+            Wasapi.Volume(src.Id).SetMasterVolumeLevelScalar(level, ref none); // put the level back exactly
             t.Undo();
             Check("undo: Windows output restored", Wasapi.DefaultId(Wasapi.Render) == before);
             Check("undo: mute restored", Muted(src.Id) == muteBefore);
@@ -107,6 +114,9 @@ namespace AndyAudio
       cc.ReleaseBuffer(fr); cc.GetNextPacketSize(out n); } }
     c.Stop(); return edges;
   }
+
+        [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, int flags, IntPtr extra);
+        static void Key(byte vk) { keybd_event(vk, 0, 0, IntPtr.Zero); keybd_event(vk, 0, 2, IntPtr.Zero); }
 
         static bool Muted(string id)
         {
