@@ -329,6 +329,9 @@ namespace AndyAudio
                     Thread.Sleep(2);
                     uint n;
                     cc.GetNextPacketSize(out n);
+                    if (n == 0)
+                        foreach (var o in outs)
+                            try { o.KeepAlive(); } catch (Exception) { } // a vanished device is dealt with on the next Write
                     while (n > 0 && running)
                     {
                         IntPtr data;
@@ -379,7 +382,9 @@ namespace AndyAudio
     // One speaker. Keeps its buffer filled to exactly BaseMs + its Delay, so every speaker plays each sample at the same moment.
     class Output : IDisposable
     {
-        const int BaseMs = 30; // headroom against packet timing jitter; the same for every speaker, so it doesn't affect sync
+        // Headroom against packet timing jitter; the same for every speaker, so it doesn't affect sync. It must exceed
+        // KeepAlive's 22 ms plus the usual capture lag (~13 ms), so audio resuming after a gap never has to be trimmed.
+        const int BaseMs = 40;
         public readonly Device Dev;
         readonly IAudioClient client;
         readonly IAudioRenderClient render;
@@ -393,15 +398,16 @@ namespace AndyAudio
         double avgErr;
         int lastDelay = -1;
         // For "Copy info": what this speaker has been doing.
-        long statPlayed, statSkipped, statSilence, statPackets, statJumps, statUntrusted, statDry, statLate, statEarly;
+        long statPlayed, statSkipped, statSilence, statPackets, statJumps, statUntrusted, statDry, statLate, statEarly, statKept;
+        bool idle; // we have been feeding it silence because no audio was arriving
         double statErr, statAge;
         int statFill;
 
         public string Info()
         {
-            return string.Format("{0}: packets {1}, played {2}, skipped {3}, silence {4}, jumps {5} (ran dry {13}, late {14}, early {15}), clock rejected {6}, buffer {7}/{8}, err {9:F1} ms, age {10:F1} ms, volume {11}%, delay {12}",
+            return string.Format("{0}: packets {1}, played {2}, skipped {3}, silence {4}, jumps {5} (ran dry {13}, late {14}, early {15}, kept alive {16}), clock rejected {6}, buffer {7}/{8}, err {9:F1} ms, age {10:F1} ms, volume {11}%, delay {12}",
                 Dev.Name, statPackets, statPlayed, statSkipped, statSilence, statJumps, statUntrusted, statFill, size, statErr, statAge, Dev.Volume, Dev.Delay,
-                statDry, statLate, statEarly);
+                statDry, statLate, statEarly, statKept);
         }
 
         public Output(Device d, IntPtr fmt)
@@ -425,6 +431,47 @@ namespace AndyAudio
             client.Start();
         }
 
+        // Called while no captured audio is waiting. A speaker that runs completely dry can take a while to restart
+        // (USB speakers: 250 ms measured), which clips the start of the next sound, so keep a little silence queued.
+        public void KeepAlive()
+        {
+            uint p;
+            double now;
+            Fill(out p, out now); // keeps learning the device's own delay, so the jump when audio resumes lands exactly
+            if (p >= rate * 12 / 1000) return;
+            Silence(rate * 22 / 1000 - (int)p);
+            idle = true;
+            statKept++;
+        }
+
+        // Frames queued in this speaker right now. p is Windows' own count, which is always right but moves in 10 ms steps.
+        double Fill(out uint p, out double now)
+        {
+            client.GetCurrentPadding(out p);
+            ulong pos, posTime;
+            clock.GetPosition(out pos, out posTime);
+            now = Now();
+            double played = (pos / clockFreq + (now - posTime) / 1e7) * rate; // frames played by now, smooth
+            if (p == 0) // start, or this speaker ran dry: count afresh
+            {
+                written = (long)played;
+                offset = double.MaxValue;
+                return 0;
+            }
+            double ahead = written - played;
+            offset = Math.Min(offset, ahead - p); // the device's own fixed pipeline delay (smallest gap seen)
+            double fill = ahead - offset;
+            // Some drivers report positions that stall or jump; trusting those would make us throw audio away for good.
+            // Use the fine value only while it agrees with Windows' count.
+            if (Math.Abs(fill - p) > rate * 0.015)
+            {
+                fill = p;
+                offset = double.MaxValue;
+                statUntrusted++;
+            }
+            return fill;
+        }
+
         static double Now() { return Stopwatch.GetTimestamp() * 1e7 / Stopwatch.Frequency; } // 100 ns units, like Windows' audio timestamps
 
         // packetTime: when the source captured this packet. Each speaker is steered so a sample plays BaseMs + Delay after it
@@ -432,32 +479,8 @@ namespace AndyAudio
         public void Write(IntPtr src, int n, bool silent, ulong packetTime)
         {
             uint p;
-            client.GetCurrentPadding(out p);
-            ulong pos, posTime;
-            clock.GetPosition(out pos, out posTime);
-            double now = Now();
-            double played = (pos / clockFreq + (now - posTime) / 1e7) * rate; // frames played by now, smooth (padding moves in 10 ms steps)
-            double fill;
-            if (p == 0) // start, or the source went quiet and this speaker ran dry: count afresh
-            {
-                written = (long)played;
-                offset = double.MaxValue;
-                fill = 0;
-            }
-            else
-            {
-                double ahead = written - played;
-                offset = Math.Min(offset, ahead - p); // the device's own fixed pipeline delay (smallest gap seen)
-                fill = ahead - offset;
-                // Padding only moves in ~10 ms steps but is always right. Some drivers report positions that stall or
-                // jump; trusting those would make us throw audio away for good. Use the fine value only while it agrees.
-                if (Math.Abs(fill - p) > rate * 0.015)
-                {
-                    fill = p;
-                    offset = double.MaxValue;
-                    statUntrusted++;
-                }
-            }
+            double now;
+            double fill = Fill(out p, out now);
             int delay = Dev.Delay;
             double age = packetTime == 0 ? 0 : (now - packetTime) / 1e4;
             age = Math.Max(0, Math.Min(30, age)); // bounded, so a capture timestamp that is not on our clock can't make us chase it
@@ -466,9 +489,10 @@ namespace AndyAudio
             statAge = age;
             double err = age + fill * 1000 / rate - (BaseMs + delay); // ms: positive = this packet would play late
             int used = (int)p;
-            if (p == 0 || delay != lastDelay || Math.Abs(err) > 40)
+            if (p == 0 || idle || delay != lastDelay || Math.Abs(err) > 40)
             {
-                // start, resume or new delay setting: jump straight there
+                // start, audio arriving again after a gap, or new delay setting: jump straight there
+                idle = false;
                 int k = (int)Math.Round(Math.Abs(err) * rate / 1000);
                 if (err < 0) used += Silence(Math.Min(k, size - used - n));
                 else Skip(ref src, ref n, k);
@@ -558,7 +582,7 @@ namespace AndyAudio
 
         public MainForm()
         {
-            Text = "AndyAudio 1.5";
+            Text = "AndyAudio 1.6";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(600, 500);
@@ -752,10 +776,18 @@ namespace AndyAudio
         [STAThread]
         static void Main()
         {
+            bool first;
+            var only = new Mutex(true, "AndyAudio.OneInstance", out first);
+            if (!first) // two copies would capture and replay each other's output in a loop
+            {
+                MessageBox.Show("AndyAudio is already running.", "AndyAudio");
+                return;
+            }
             SetProcessDPIAware();
             Wasapi.timeBeginPeriod(1); // 1 ms sleeps keep the added delay low
             Application.EnableVisualStyles();
             Application.Run(new MainForm());
+            GC.KeepAlive(only);
         }
     }
 
