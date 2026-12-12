@@ -87,6 +87,13 @@ namespace AndyAudio
             Check("undo: Windows output restored", Wasapi.DefaultId(Wasapi.Render) == before);
             Check("undo: mute restored", Muted(src.Id) == muteBefore);
 
+            // Windows already set to the spare when starting: Stop must not leave it there (that is silence).
+            Wasapi.SetDefault(src.Id);
+            var stuck = new Takeover(src.Id, dst.Id);
+            stuck.Undo();
+            Check("spare was already Windows' output: Stop moves Windows to a speaker instead", Wasapi.DefaultId(Wasapi.Render) == dst.Id);
+            Wasapi.SetDefault(before);
+
             Console.WriteLine(ok ? "PASS" : "FAIL");
             return ok ? 0 : 1;
         }

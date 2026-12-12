@@ -104,16 +104,19 @@ namespace AndyAudio
     // Points Windows at the source device and keeps it muted; Undo puts both back.
     class Takeover
     {
-        readonly string source, oldDefault;
+        readonly string source, oldDefault, restoreTo;
         readonly bool oldMute;
         readonly float oldLevel;
         readonly MuteGuard guard;
         IAudioEndpointVolume vol;
 
-        public Takeover(string sourceId)
+        // fallbackId: where Windows should play afterwards if it was already set to the source when we started
+        // (otherwise Stop would leave Windows playing into a silent spare output).
+        public Takeover(string sourceId, string fallbackId = null)
         {
             source = sourceId;
             oldDefault = Wasapi.DefaultId(Wasapi.Render);
+            restoreTo = oldDefault != source ? oldDefault : fallbackId;
             vol = Wasapi.Volume(sourceId);
             vol.GetMute(out oldMute);
             Guid g = Guid.Empty;
@@ -136,7 +139,7 @@ namespace AndyAudio
             try
             {
                 // Only switch back if the user hasn't picked another output themselves meanwhile.
-                if (oldDefault != source && Wasapi.DefaultId(Wasapi.Render) == source) Wasapi.SetDefault(oldDefault);
+                if (restoreTo != null && Wasapi.DefaultId(Wasapi.Render) == source) Wasapi.SetDefault(restoreTo);
             }
             catch (Exception) { } // old device gone (e.g. speaker switched off): Windows picks one itself
             try
@@ -418,7 +421,7 @@ namespace AndyAudio
 
         public MainForm()
         {
-            Text = "AndyAudio";
+            Text = "AndyAudio 1.3";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(600, 500);
@@ -539,7 +542,7 @@ namespace AndyAudio
                 status.Text = src.Name + " is ticked, so it can't also be the spare output. Pick another one at the bottom.";
                 return;
             }
-            try { takeover = new Takeover(src.Id); }
+            try { takeover = new Takeover(src.Id, outs[0].Id); }
             catch (Exception e) { status.Text = "Couldn't switch Windows to " + src.Name + ": " + e.Message; return; }
             status.Text = "Starting...";
             router.Start(src.Id, outs);
