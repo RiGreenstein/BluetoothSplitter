@@ -52,7 +52,7 @@ checks level, volume, delay, that two speakers stay in step, and that Windows' o
 AndyAudio captures what every other program plays (Windows' per-process loopback capture, excluding itself), which is
 taken before any device's volume, mute or driver processing. It writes that to each speaker in shared mode. Each speaker's
 buffer is steered, using its device clock, so every sample plays a fixed time after it was captured; clock drift is
-corrected by dropping or repeating a few samples at a time, which can't be heard. The spare output only exists to give
+corrected by playing a touch faster or slower (0.5% at most), which can't be heard. The spare output only exists to give
 Windows somewhere silent to play; its volume is read and applied as the master volume.
 
 On Windows versions before Windows 10 2004 it falls back to capturing the spare output itself. Some audio drivers

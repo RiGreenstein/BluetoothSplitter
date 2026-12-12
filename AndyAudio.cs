@@ -392,7 +392,10 @@ namespace AndyAudio
         readonly bool isFloat;
         readonly IAudioClock clock;
         readonly double clockFreq;
-        float[] scratch = new float[0];
+        float[] inBuf = new float[0], outBuf = new float[0], hist; // hist: the last 3 source frames, for interpolating
+        double phase;      // position of the next output sample between source frames
+        double speed = 1;  // source frames used per frame played
+        bool late;         // the last packet was dropped for being late
         long written;                    // frames handed to Windows, counted from the last restart
         double offset = double.MaxValue; // see Write
         double avgErr;
@@ -405,9 +408,9 @@ namespace AndyAudio
 
         public string Info()
         {
-            return string.Format("{0}: packets {1}, played {2}, skipped {3}, silence {4}, jumps {5} (ran dry {13}, late {14}, early {15}, kept alive {16}), clock rejected {6}, buffer {7}/{8}, err {9:F1} ms, age {10:F1} ms, volume {11}%, delay {12}",
+            return string.Format("{0}: packets {1}, played {2}, skipped {3}, silence {4}, jumps {5} (ran dry {13}, late {14}, early {15}, kept alive {16}), clock rejected {6}, buffer {7}/{8}, err {9:F1} ms, age {10:F1} ms, speed {17:+0.00;-0.00}%, volume {11}%, delay {12}",
                 Dev.Name, statPackets, statPlayed, statSkipped, statSilence, statJumps, statUntrusted, statFill, size, statErr, statAge, Dev.Volume, Dev.Delay,
-                statDry, statLate, statEarly, statKept);
+                statDry, statLate, statEarly, statKept, (speed - 1) * 100);
         }
 
         public Output(Device d, IntPtr fmt)
@@ -417,6 +420,7 @@ namespace AndyAudio
             rate = Marshal.ReadInt32(fmt, 4);
             block = Marshal.ReadInt16(fmt, 12);
             isFloat = Marshal.ReadInt16(fmt, 14) == 32; // shared-mode mix formats are 32-bit float
+            hist = new float[3 * channels];
             client = Wasapi.Client(d.Id);
             // Windows converts the source's format (rate, channels) to whatever this device uses. 1 s buffer: room for the delay.
             client.Initialize(0, Wasapi.AutoConvertPcm | Wasapi.SrcDefaultQuality, 10000000, 0, fmt, IntPtr.Zero);
@@ -489,7 +493,8 @@ namespace AndyAudio
             statAge = age;
             double err = age + fill * 1000 / rate - (BaseMs + delay); // ms: positive = this packet would play late
             int used = (int)p;
-            if (p == 0 || idle || delay != lastDelay || Math.Abs(err) > 40)
+            // (a speaker that stalled is brought all the way back in step, not just under the 40 ms limit)
+            if (p == 0 || idle || delay != lastDelay || Math.Abs(err) > 40 || (late && err > 10))
             {
                 // start, audio arriving again after a gap, or new delay setting: jump straight there
                 idle = false;
@@ -497,21 +502,68 @@ namespace AndyAudio
                 if (err < 0) used += Silence(Math.Min(k, size - used - n));
                 else Skip(ref src, ref n, k);
                 avgErr = 0;
+                speed = 1;
+                phase = 0;
+                Array.Clear(hist, 0, hist.Length);
+                late = err > 10;
                 lastDelay = delay;
                 statJumps++;
                 if (p == 0) statDry++; else if (err > 40) statLate++; else if (err < -40) statEarly++;
             }
             else
             {
-                // Small, steady corrections for clock drift: drop or repeat a few samples (<0.2 ms), which can't be heard.
-                avgErr += (err - avgErr) * 0.1;
-                int k = Math.Min(8, (int)(Math.Abs(avgErr) * rate / 1000 / 5));
-                if (k > 0 && avgErr > 0) Skip(ref src, ref n, k);
-                else if (k > 0) used += Put(src, Math.Min(k, n), silent);
-                avgErr -= Math.Sign(avgErr) * k * 1000.0 / rate;
+                // Clock drift: play a touch faster or slower (0.5% at most, far too little to hear). Dropping or repeating
+                // samples instead clicks. Smoothed over half a second: a single reading is only good to a few ms.
+                late = false;
+                avgErr += (err - avgErr) * 0.02;
+                speed = 1 + Math.Max(-0.005, Math.Min(0.005, avgErr * 0.0005));
             }
             statErr = err;
-            Put(src, Math.Min(n, size - used), silent);
+            Play(src, n, silent, size - used);
+        }
+
+        // Plays n source frames at the current speed, interpolating between samples (Catmull-Rom).
+        void Play(IntPtr src, int n, bool silent, int room)
+        {
+            if (n <= 0) return;
+            if (!isFloat) // shortcut: no volume or drift correction for non-float formats (Windows' mix formats are float); convert them if one ever shows up
+            {
+                Put(src, Math.Min(n, room), silent);
+                return;
+            }
+            int ch = channels;
+            int m = Math.Min(room, (int)Math.Ceiling((n - phase) / speed)); // output frames whose position falls inside this packet
+            float gain = Dev.Gain * Router.MasterGain;
+            if (inBuf.Length < (n + 3) * ch) inBuf = new float[(n + 3) * ch];
+            Array.Copy(hist, 0, inBuf, 0, 3 * ch);
+            if (silent) Array.Clear(inBuf, 3 * ch, n * ch);
+            else Marshal.Copy(src, inBuf, 3 * ch, n * ch);
+            Array.Copy(inBuf, n * ch, hist, 0, 3 * ch);
+            double q = phase;
+            phase = Math.Max(0, phase + m * speed - n);
+            if (m <= 0) return;
+            if (silent || gain <= 0)
+            {
+                Silence(m);
+                return;
+            }
+            if (outBuf.Length < m * ch) outBuf = new float[m * ch];
+            for (int j = 0; j < m; j++, q += speed)
+            {
+                int i = (int)q * ch;
+                float x = (float)(q - (int)q);
+                for (int c = 0; c < ch; c++, i++)
+                {
+                    float a = inBuf[i], b = inBuf[i + ch], d = inBuf[i + 2 * ch], e = inBuf[i + 3 * ch];
+                    outBuf[j * ch + c] = gain * (b + 0.5f * x * (d - a + x * (2 * a - 5 * b + 4 * d - e + x * (3 * (b - d) + e - a))));
+                }
+            }
+            IntPtr dst;
+            render.GetBuffer((uint)m, out dst);
+            Marshal.Copy(outBuf, 0, dst, m * ch);
+            render.ReleaseBuffer((uint)m, 0);
+            written += m;
+            statPlayed += m;
         }
 
         void Skip(ref IntPtr src, ref int n, int k)
@@ -535,20 +587,11 @@ namespace AndyAudio
 
         int Put(IntPtr src, int n, bool silent)
         {
-            float gain = Dev.Gain * Router.MasterGain;
-            if (silent || gain <= 0) return Silence(n);
+            if (silent) return Silence(n);
             if (n <= 0) return 0;
             IntPtr dst;
             render.GetBuffer((uint)n, out dst);
-            if (gain >= 1 || !isFloat) Wasapi.Copy(dst, src, (IntPtr)(n * block));
-            else
-            {
-                int k = n * channels;
-                if (scratch.Length < k) scratch = new float[k];
-                Marshal.Copy(src, scratch, 0, k);
-                for (int i = 0; i < k; i++) scratch[i] *= gain;
-                Marshal.Copy(scratch, 0, dst, k);
-            }
+            Wasapi.Copy(dst, src, (IntPtr)(n * block));
             render.ReleaseBuffer((uint)n, 0);
             written += n;
             statPlayed += n;
@@ -582,7 +625,7 @@ namespace AndyAudio
 
         public MainForm()
         {
-            Text = "AndyAudio 1.6";
+            Text = "AndyAudio 1.7";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(600, 500);
