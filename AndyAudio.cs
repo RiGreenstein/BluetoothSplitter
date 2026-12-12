@@ -178,6 +178,15 @@ namespace AndyAudio
         Thread thread;
         public Action<string> OnStatus = delegate { };
         public volatile float Level; // loudest captured sample since the UI last reset it: shows whether sound is arriving
+        volatile Output[] live = new Output[0];
+        long statPackets, statSilentPackets;
+        float statPeak;
+
+        public string Info()
+        {
+            return string.Format("capture: packets {0}, flagged silent {1}, loudest sample ever {2:F3}\r\n", statPackets, statSilentPackets, statPeak) +
+                   string.Join("\r\n", live.Select(o => "  " + o.Info()));
+        }
         public bool Running { get { return running; } }
 
         public void Start(string sourceId, List<Device> outputs)
@@ -216,6 +225,9 @@ namespace AndyAudio
                     catch (Exception e) { failed.Add(d.Name + " (" + e.Message.Trim() + ")"); }
                 }
                 if (outs.Count == 0) throw new Exception("could not open " + string.Join(", ", failed));
+                live = outs.ToArray();
+                statPackets = statSilentPackets = 0;
+                statPeak = 0;
                 cap.Start();
                 OnStatus("Playing on " + string.Join(", ", outs.Select(o => o.Dev.Name)) +
                          (failed.Count > 0 ? ".  Could not open: " + string.Join(", ", failed) : ""));
@@ -232,6 +244,8 @@ namespace AndyAudio
                         ulong pos, qpc;
                         cc.GetBuffer(out data, out frames, out flags, out pos, out qpc);
                         bool silent = (flags & 2) != 0;
+                        statPackets++;
+                        if (silent) statSilentPackets++;
                         if (!silent && isFloat)
                         {
                             int k = (int)frames * channels;
@@ -240,6 +254,7 @@ namespace AndyAudio
                             float peak = Level;
                             for (int i = 0; i < k; i++) peak = Math.Max(peak, Math.Abs(peek[i]));
                             Level = peak;
+                            statPeak = Math.Max(statPeak, peak);
                         }
                         for (int i = outs.Count - 1; i >= 0; i--)
                         {
@@ -285,6 +300,17 @@ namespace AndyAudio
         double offset = double.MaxValue; // see Write
         double avgErr;
         int lastDelay = -1;
+        // For "Copy info": what this speaker has been doing.
+        long statPlayed, statSkipped, statSilence, statPackets, statJumps, statUntrusted, statDry, statLate, statEarly;
+        double statErr, statAge;
+        int statFill;
+
+        public string Info()
+        {
+            return string.Format("{0}: packets {1}, played {2}, skipped {3}, silence {4}, jumps {5} (ran dry {13}, late {14}, early {15}), clock rejected {6}, buffer {7}/{8}, err {9:F1} ms, age {10:F1} ms, volume {11}%, delay {12}",
+                Dev.Name, statPackets, statPlayed, statSkipped, statSilence, statJumps, statUntrusted, statFill, size, statErr, statAge, Dev.Volume, Dev.Delay,
+                statDry, statLate, statEarly);
+        }
 
         public Output(Device d, IntPtr fmt)
         {
@@ -331,9 +357,21 @@ namespace AndyAudio
                 double ahead = written - played;
                 offset = Math.Min(offset, ahead - p); // the device's own fixed pipeline delay (smallest gap seen)
                 fill = ahead - offset;
+                // Padding only moves in ~10 ms steps but is always right. Some drivers report positions that stall or
+                // jump; trusting those would make us throw audio away for good. Use the fine value only while it agrees.
+                if (Math.Abs(fill - p) > rate * 0.015)
+                {
+                    fill = p;
+                    offset = double.MaxValue;
+                    statUntrusted++;
+                }
             }
             int delay = Dev.Delay;
             double age = packetTime == 0 ? 0 : (now - packetTime) / 1e4;
+            age = Math.Max(0, Math.Min(30, age)); // bounded, so a capture timestamp that is not on our clock can't make us chase it
+            statPackets++;
+            statFill = (int)p;
+            statAge = age;
             double err = age + fill * 1000 / rate - (BaseMs + delay); // ms: positive = this packet would play late
             int used = (int)p;
             if (p == 0 || delay != lastDelay || Math.Abs(err) > 40)
@@ -344,6 +382,8 @@ namespace AndyAudio
                 else Skip(ref src, ref n, k);
                 avgErr = 0;
                 lastDelay = delay;
+                statJumps++;
+                if (p == 0) statDry++; else if (err > 40) statLate++; else if (err < -40) statEarly++;
             }
             else
             {
@@ -354,6 +394,7 @@ namespace AndyAudio
                 else if (k > 0) used += Put(src, Math.Min(k, n), silent);
                 avgErr -= Math.Sign(avgErr) * k * 1000.0 / rate;
             }
+            statErr = err;
             Put(src, Math.Min(n, size - used), silent);
         }
 
@@ -362,6 +403,7 @@ namespace AndyAudio
             k = Math.Min(k, n);
             src = IntPtr.Add(src, k * block);
             n -= k;
+            statSkipped += k;
         }
 
         int Silence(int n)
@@ -371,6 +413,7 @@ namespace AndyAudio
             render.GetBuffer((uint)n, out dst);
             render.ReleaseBuffer((uint)n, 2); // AUDCLNT_BUFFERFLAGS_SILENT
             written += n;
+            statSilence += n;
             return n;
         }
 
@@ -392,6 +435,7 @@ namespace AndyAudio
             }
             render.ReleaseBuffer((uint)n, 0);
             written += n;
+            statPlayed += n;
             return n;
         }
 
@@ -407,6 +451,7 @@ namespace AndyAudio
         readonly TableLayoutPanel rows = new TableLayoutPanel { ColumnCount = 4, AutoSize = true, Dock = DockStyle.Top };
         readonly Button go = new Button { Text = "Start", AutoSize = true };
         readonly Button refresh = new Button { Text = "Refresh devices", AutoSize = true };
+        readonly Button copy = new Button { Text = "Copy info", AutoSize = true };
         readonly Label status = new Label { AutoSize = true, Margin = new Padding(3, 8, 3, 3), MaximumSize = new Size(570, 0),
             Text = "Tick your speakers and press Start. They all get the same copy, so they play in sync." };
         readonly ProgressBar meter = new ProgressBar { Width = 90, Height = 14, Margin = new Padding(12, 9, 3, 3) };
@@ -421,7 +466,7 @@ namespace AndyAudio
 
         public MainForm()
         {
-            Text = "AndyAudio 1.3";
+            Text = "AndyAudio 1.4";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(600, 500);
@@ -433,6 +478,7 @@ namespace AndyAudio
             var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
             buttons.Controls.Add(go);
             buttons.Controls.Add(refresh);
+            buttons.Controls.Add(copy);
             buttons.Controls.Add(meter);
             buttons.Controls.Add(meterText);
             var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(10) };
@@ -449,6 +495,7 @@ namespace AndyAudio
 
             go.Click += delegate { Toggle(); };
             refresh.Click += delegate { LoadDevices(); };
+            copy.Click += delegate { CopyInfo(); };
             router.OnStatus = s =>
             {
                 if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => { status.Text = s; SyncUi(); }));
@@ -559,6 +606,39 @@ namespace AndyAudio
             quietTicks = on && level < 0.0005f ? quietTicks + 1 : 0;
             meterText.Text = !on ? "" : quietTicks < 30 ? "sound from Windows" :
                 "no sound from Windows right now (if something is playing, restart that app)";
+        }
+
+        // Everything needed to see why a PC is silent, as text to paste into a bug report.
+        void CopyInfo()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine(Text + " on " + Environment.OSVersion.VersionString + (router.Running ? " (running)" : " (stopped)"));
+            sb.AppendLine("status: " + status.Text + " | " + meterText.Text);
+            string def = null;
+            try { def = Wasapi.DefaultId(Wasapi.Render); } catch (Exception) { }
+            foreach (var d in devices)
+            {
+                string state;
+                try
+                {
+                    var v = Wasapi.Volume(d.Id);
+                    bool muted;
+                    float level;
+                    v.GetMute(out muted);
+                    v.GetMasterVolumeLevelScalar(out level);
+                    state = string.Format("Windows volume {0:F0}%{1}", level * 100, muted ? ", MUTED" : "");
+                }
+                catch (Exception e) { state = e.Message.Trim(); }
+                sb.AppendLine((d.Id == def ? "[Windows output] " : "") + (d.Checked ? "[ticked] " : "") +
+                              (source.SelectedItem == d ? "[spare] " : "") + d.Name + ": " + state);
+            }
+            sb.AppendLine(router.Info());
+            try
+            {
+                Clipboard.SetText(sb.ToString());
+                status.Text = "Info copied. Paste it into your chat with Claude.";
+            }
+            catch (Exception e) { status.Text = "Could not copy: " + e.Message; }
         }
 
         void EndTakeover()

@@ -21,6 +21,9 @@ The bar next to the buttons shows whether Windows' sound is reaching AndyAudio. 
 check that speaker's own volume in Windows. If it stays empty while something is playing, restart the app that is playing
 (a few apps keep using the old output). A Bluetooth headset can appear twice: tick the plain one, not "Hands-Free".
 
+**Still silent?** Press **Copy info** while it is running and something is playing, then paste the text into a
+[new issue](../../issues/new). It lists the devices, their Windows volume and mute, and what AndyAudio sent to each speaker.
+
 While it runs, AndyAudio turns the spare output up to 100% (it is muted, so you hear nothing from it) because Windows
 scales the captured sound by that output's volume; a spare left at a low volume used to make every speaker quiet or
 silent. The old volume comes back on Stop.
